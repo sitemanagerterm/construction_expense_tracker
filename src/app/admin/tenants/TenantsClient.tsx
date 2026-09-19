@@ -166,8 +166,8 @@ export default function TenantsClient({ initialTenants, subscriptionPlans }: { i
                 <div className="flex flex-col items-start gap-1.5">
                   <div className="flex items-center gap-1.5">
                     <span className={`inline-flex items-center px-2.5 py-1 rounded-full text-[10px] font-bold tracking-wider uppercase whitespace-nowrap ${
-                      tenant.subscriptionTier === 'TRIAL' ? 'bg-blue-100 text-blue-700' : 
-                      (tenant.subscriptionExpiry && new Date(tenant.subscriptionExpiry) < new Date() ? 'bg-red-100 text-red-700' : 'bg-green-100 text-green-700')
+                      tenant.subscriptionExpiry && new Date(tenant.subscriptionExpiry) < new Date() ? 'bg-red-100 text-red-700' : 
+                      (tenant.subscriptionTier === 'TRIAL' ? 'bg-blue-100 text-blue-700' : 'bg-green-100 text-green-700')
                     }`}>
                       {tenant.subscriptionExpiry && new Date(tenant.subscriptionExpiry) < new Date() 
                         ? 'EXPIRED' 
