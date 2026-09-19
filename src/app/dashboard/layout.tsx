@@ -9,6 +9,7 @@ import DesktopHeader from "@/components/dashboard/DesktopHeader";
 import { prisma } from "@/lib/prisma";
 import { TenantPreferencesProvider } from "@/components/providers/TenantProvider";
 import { SiteProvider } from "@/components/providers/SiteProvider";
+import PushNotificationManager from "@/components/PushNotificationManager";
 
 export default async function DashboardLayout({
   children,
@@ -61,6 +62,7 @@ export default async function DashboardLayout({
   return (
     <TenantPreferencesProvider language={tenant?.language || "en"} currency={tenant?.currency || "INR"}>
       <SiteProvider initialProjects={allProjects}>
+        <PushNotificationManager />
         <div className="flex h-screen bg-slate-50 dark:bg-brandbg overflow-hidden text-gray-900 dark:text-slate-200 font-sans transition-colors duration-200">
         {/* Desktop Sidebar */}
         <Sidebar user={userWithRole} tenantName={tenant?.name || "Company"} />
