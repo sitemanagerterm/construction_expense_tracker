@@ -10,12 +10,14 @@ const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 const TRIAL_MAX_AI_USES = 5;
 const PAID_DAILY_AI_USES = 30;
 
-// Ordered fallback chain of active, fast multimodal Gemini models (supports image + audio)
-const GEMINI_FALLBACK_MODELS = [
-  "gemini-3.8-flash",
-  "gemini-3.5-flash",
-  "gemini-3.5-flash-lite",
-] as const;
+// Ordered fallback chain: disable thinking on Flash models so responses return in ~2s instead of ~27s
+const GEMINI_FALLBACK_MODELS: Array<{ model: string; disableThinking: boolean }> = [
+  { model: "gemini-3.5-flash", disableThinking: true },
+  { model: "gemini-3.5-flash-lite", disableThinking: false },
+  { model: "gemini-3.8-flash", disableThinking: true },
+];
+
+const PER_MODEL_TIMEOUT_MS = 12000;
 
 export type AiQuotaStatus = {
   allowed: boolean;
@@ -214,6 +216,7 @@ function isRetryableOrFallbackError(error: any): boolean {
     status === 404 ||
     msg.includes("503") ||
     msg.includes("429") ||
+    msg.includes("timeout") ||
     msg.includes("unavailable") ||
     msg.includes("high demand") ||
     msg.includes("overloaded") ||
@@ -231,6 +234,7 @@ function formatFriendlyAiError(error: any, fallbackText: string): string {
   if (
     status === 503 ||
     msg.includes("503") ||
+    msg.includes("timeout") ||
     msg.includes("unavailable") ||
     msg.includes("high demand") ||
     msg.includes("overloaded")
@@ -265,13 +269,21 @@ async function generateWithFallback(
   let lastError: any = null;
 
   for (let i = 0; i < GEMINI_FALLBACK_MODELS.length; i++) {
-    const model = GEMINI_FALLBACK_MODELS[i];
+    const { model, disableThinking } = GEMINI_FALLBACK_MODELS[i];
+    const requestConfig = disableThinking
+      ? { ...config, thinkingConfig: { thinkingBudget: 0 } }
+      : config;
     try {
-      const response = await ai.models.generateContent({
-        model,
-        contents,
-        config,
-      });
+      const response = await Promise.race([
+        ai.models.generateContent({
+          model,
+          contents,
+          config: requestConfig,
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error(`Model "${model}" timeout`)), PER_MODEL_TIMEOUT_MS)
+        ),
+      ]);
       if (response.text) {
         return response.text;
       }

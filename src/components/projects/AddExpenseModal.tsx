@@ -21,7 +21,7 @@ import "react-datepicker/dist/react-datepicker.css";
 
 const FALLBACK_DEFAULT_CATEGORIES = ["Labour", "Materials", "Transport", "Food"];
 const MAX_QUICK_CHIPS = 8;
-const MAX_VOICE_SECONDS = 45;
+const MAX_VOICE_SECONDS = 30;
 
 export default function AddExpenseModal({ isOpen, onClose, projectId, projectName, currency, onAddExpenses }: any) {
 
@@ -380,23 +380,37 @@ export default function AddExpenseModal({ isOpen, onClose, projectId, projectNam
     setIsProcessing(true);
     try {
       const reader = new FileReader();
-      reader.onloadend = async () => {
-        const base64Data = (reader.result as string).split(',')[1];
-        const res = await parseMultipleExpensesFromAudio(base64Data, blob.type);
-        if ((res as any)?.quota) setAiQuota((res as any).quota);
-        if (res.success && (res as any).data && Array.isArray((res as any).data)) {
-          const newExpenses = (res as any).data.map((exp: any) => ({
-            id: Math.random().toString(36).substr(2, 9),
-            category: exp.category,
-            amount: exp.amount,
-            notes: exp.notes || exp.category
-          }));
-          setDetectedExpenses(newExpenses);
-          toast.success(t('voice_parsed') || "Voice parsed successfully!");
-        } else {
-          toast.error((res as any).error || t('voice_parsed_err') || "AI couldn't understand the voice note.");
-        }
+      reader.onerror = () => {
+        toast.error(t('audio_error') || "Error reading audio recording");
         setIsProcessing(false);
+      };
+      reader.onloadend = async () => {
+        try {
+          const base64Data = (reader.result as string)?.split(',')[1];
+          if (!base64Data) {
+            toast.error(t('audio_error') || "Empty audio recording");
+            return;
+          }
+          const res = await parseMultipleExpensesFromAudio(base64Data, blob.type);
+          if ((res as any)?.quota) setAiQuota((res as any).quota);
+          if (res.success && (res as any).data && Array.isArray((res as any).data)) {
+            const newExpenses = (res as any).data.map((exp: any) => ({
+              id: Math.random().toString(36).substr(2, 9),
+              category: exp.category,
+              amount: exp.amount,
+              notes: exp.notes || exp.category
+            }));
+            setDetectedExpenses(newExpenses);
+            toast.success(t('voice_parsed') || "Voice parsed successfully!");
+          } else {
+            toast.error((res as any).error || t('voice_parsed_err') || "AI couldn't understand the voice note.");
+          }
+        } catch (err) {
+          console.error("Audio parse request failed:", err);
+          toast.error("AI request timed out or failed. Please try again or type directly above.");
+        } finally {
+          setIsProcessing(false);
+        }
       };
       reader.readAsDataURL(blob);
     } catch (err) {
@@ -795,7 +809,9 @@ export default function AddExpenseModal({ isOpen, onClose, projectId, projectNam
                     {isRecording ? (
                        <div className="flex items-center justify-center gap-2">
                          <span className="w-2 h-2 bg-red-500 rounded-full animate-pulse inline-block" />
-                         <span className="text-xs font-bold">{formatTime(recordingSeconds)}</span>
+                         <span className="text-xs font-bold">
+                           {formatTime(recordingSeconds)} / {formatTime(MAX_VOICE_SECONDS)}
+                         </span>
                        </div>
                     ) : (
                       <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
