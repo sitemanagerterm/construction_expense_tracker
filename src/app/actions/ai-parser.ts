@@ -10,11 +10,11 @@ const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 const TRIAL_MAX_AI_USES = 5;
 const PAID_DAILY_AI_USES = 30;
 
-// Ordered fallback chain of fast multimodal Gemini models (supports image + audio)
+// Ordered fallback chain of active, fast multimodal Gemini models (supports image + audio)
 const GEMINI_FALLBACK_MODELS = [
-  "gemini-2.5-flash",
-  "gemini-2.5-flash-lite",
-  "gemini-2.0-flash",
+  "gemini-3.8-flash",
+  "gemini-3.5-flash",
+  "gemini-3.5-flash-lite",
 ] as const;
 
 export type AiQuotaStatus = {
