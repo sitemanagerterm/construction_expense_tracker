@@ -4,19 +4,38 @@ import React, { useState, useEffect, useRef } from "react";
 
 import { formatCurrency } from "@/lib/utils";
 import { useTenantPreferences } from "@/components/providers/TenantProvider";
-import { parseMultipleExpensesFromAudio, parseExpenseFromImage } from "@/app/actions/ai-parser";
+import {
+  parseMultipleExpensesFromAudio,
+  parseExpenseFromImage,
+  getAiQuotaStatus,
+  type AiQuotaStatus,
+} from "@/app/actions/ai-parser";
+import {
+  getExpenseModalCategories,
+  addTenantCategory,
+  hideTenantCategory,
+} from "@/app/actions/categories";
 import { toast } from "react-hot-toast";
 import DatePicker from "react-datepicker";
 import "react-datepicker/dist/react-datepicker.css";
 
+const FALLBACK_DEFAULT_CATEGORIES = ["Labour", "Materials", "Transport", "Food"];
+const MAX_QUICK_CHIPS = 8;
+const MAX_VOICE_SECONDS = 45;
+
 export default function AddExpenseModal({ isOpen, onClose, projectId, projectName, currency, onAddExpenses }: any) {
 
   const { t } = useTenantPreferences();
-  const DEFAULT_CATEGORIES = ["Food", "Maligai", "Medical", "Paal", "Sand", "Steel", "Tools", "Transport"];
-  const [categories, setCategories] = useState(DEFAULT_CATEGORIES);
+  const [topCategories, setTopCategories] = useState<string[]>(FALLBACK_DEFAULT_CATEGORIES);
+  const [allCategories, setAllCategories] = useState<string[]>(FALLBACK_DEFAULT_CATEGORIES);
+  const [isLoadingCategories, setIsLoadingCategories] = useState(false);
+  const [isSavingCategory, setIsSavingCategory] = useState(false);
+  const [showSuggestions, setShowSuggestions] = useState(false);
   const [isAddingCategory, setIsAddingCategory] = useState(false);
   const [newCategoryName, setNewCategoryName] = useState("");
   const [categoryToDelete, setCategoryToDelete] = useState<string | null>(null);
+  const [aiQuota, setAiQuota] = useState<AiQuotaStatus | null>(null);
+  const categoryInputWrapperRef = useRef<HTMLDivElement>(null);
 
   const [tab, setTab] = useState<"MANUAL" | "VOICE" | "IMAGE" | "SMART">("MANUAL");
   
@@ -62,22 +81,149 @@ export default function AddExpenseModal({ isOpen, onClose, projectId, projectNam
     }
   }, [smartText, tab]);
 
-  // Cleanup on close
+  // Load account-wise categories (top 8 recent + full list for search) whenever modal opens
+  const refreshCategories = async () => {
+    setIsLoadingCategories(true);
+    try {
+      const res = await getExpenseModalCategories(projectId);
+      if (res?.success) {
+        setTopCategories(res.topCategories.slice(0, MAX_QUICK_CHIPS));
+        setAllCategories(res.allCategories);
+      }
+    } catch (err) {
+      console.error("Failed to load categories:", err);
+    } finally {
+      setIsLoadingCategories(false);
+    }
+  };
+
   useEffect(() => {
-    if (!isOpen) {
+    if (isOpen) {
+      refreshCategories();
+      getAiQuotaStatus()
+        .then((res) => {
+          if (res?.success && res.quota) setAiQuota(res.quota);
+        })
+        .catch(() => {});
+    } else {
       setImagePreview(null);
       setDetectedExpenses([]);
       setIsRecording(false);
       setRecordingSeconds(0);
+      setShowSuggestions(false);
+      setIsAddingCategory(false);
+      setNewCategoryName("");
+      setCategoryToDelete(null);
       if (timerRef.current) clearInterval(timerRef.current);
     }
-  }, [isOpen]);
+  }, [isOpen, projectId]);
+
+  // Close autocomplete dropdown on outside click
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      if (
+        categoryInputWrapperRef.current &&
+        !categoryInputWrapperRef.current.contains(event.target as Node)
+      ) {
+        setShowSuggestions(false);
+      }
+    };
+    document.addEventListener("mousedown", handleClickOutside);
+    return () => document.removeEventListener("mousedown", handleClickOutside);
+  }, []);
 
   if (!isOpen) return null;
 
+  const trimmedQuery = manualCategory.trim();
+  const normalizedQuery = trimmedQuery.toLowerCase();
+
+  const matchingCategories = normalizedQuery
+    ? allCategories
+        .filter((cat) => cat.toLowerCase().includes(normalizedQuery))
+        .sort((a, b) => {
+          const aStarts = a.toLowerCase().startsWith(normalizedQuery) ? 0 : 1;
+          const bStarts = b.toLowerCase().startsWith(normalizedQuery) ? 0 : 1;
+          if (aStarts !== bStarts) return aStarts - bStarts;
+          return a.localeCompare(b);
+        })
+        .slice(0, 6)
+    : [];
+
+  const exactCategoryMatch = allCategories.find(
+    (cat) => cat.toLowerCase() === normalizedQuery
+  );
+
+  const handleSaveNewCategory = async (rawName: string) => {
+    const trimmed = rawName.trim();
+    if (!trimmed || isSavingCategory) return;
+
+    setIsSavingCategory(true);
+    try {
+      const res = await addTenantCategory(trimmed);
+      if (res?.success && res.category) {
+        const savedName = res.category;
+        setTopCategories((prev) => {
+          const without = prev.filter((c) => c.toLowerCase() !== savedName.toLowerCase());
+          return [savedName, ...without].slice(0, MAX_QUICK_CHIPS);
+        });
+        setAllCategories((prev) => {
+          if (prev.some((c) => c.toLowerCase() === savedName.toLowerCase())) return prev;
+          return [savedName, ...prev];
+        });
+        setManualCategory(savedName);
+        setShowSuggestions(false);
+        setIsAddingCategory(false);
+        setNewCategoryName("");
+        if (res.alreadyExisted) {
+          toast.success(`"${savedName}" already exists — selected`);
+        } else {
+          toast.success(`Category "${savedName}" added`);
+        }
+      } else {
+        toast.error(res?.error || "Failed to add category");
+      }
+    } catch (err) {
+      console.error(err);
+      toast.error("Failed to add category");
+    } finally {
+      setIsSavingCategory(false);
+    }
+  };
+
+  const handleConfirmDeleteCategory = async () => {
+    if (!categoryToDelete) return;
+    const target = categoryToDelete;
+    setCategoryToDelete(null);
+
+    // Optimistic update
+    setTopCategories((prev) => prev.filter((c) => c !== target));
+    setAllCategories((prev) => prev.filter((c) => c !== target));
+    if (manualCategory.toLowerCase() === target.toLowerCase()) {
+      setManualCategory("");
+    }
+
+    const res = await hideTenantCategory(target);
+    if (res?.success) {
+      // Refresh so the next most-recent category (if >8 existed) fills the slot
+      refreshCategories();
+    } else {
+      toast.error(res?.error || "Failed to remove category");
+      refreshCategories();
+    }
+  };
+
   const handleAddManual = () => {
-    if (manualCategory && manualAmount) {
-      const properCat = manualCategory.charAt(0).toUpperCase() + manualCategory.slice(1).toLowerCase();
+    if (manualCategory.trim() && manualAmount) {
+      const matched = allCategories.find(
+        (c) => c.toLowerCase() === manualCategory.trim().toLowerCase()
+      );
+      const properCat =
+        matched ||
+        manualCategory
+          .trim()
+          .split(/\s+/)
+          .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
+          .join(" ");
       setStagedExpenses(prev => [...prev, {
         id: Math.random().toString(36).substr(2, 9),
         category: properCat,
@@ -87,6 +233,7 @@ export default function AddExpenseModal({ isOpen, onClose, projectId, projectNam
       setManualCategory("");
       setManualAmount("");
       setManualNotes("");
+      setShowSuggestions(false);
     }
   };
 
@@ -99,6 +246,10 @@ export default function AddExpenseModal({ isOpen, onClose, projectId, projectNam
   };
 
   const startRecording = async () => {
+    if (aiQuota && !aiQuota.allowed) {
+      toast.error(aiQuota.reason || "AI usage limit reached.");
+      return;
+    }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const mediaRecorder = new MediaRecorder(stream);
@@ -119,7 +270,23 @@ export default function AddExpenseModal({ isOpen, onClose, projectId, projectNam
       mediaRecorder.start();
       setIsRecording(true);
       setRecordingSeconds(0);
-      timerRef.current = setInterval(() => setRecordingSeconds(s => s + 1), 1000);
+      timerRef.current = setInterval(() => {
+        setRecordingSeconds((s) => {
+          if (s + 1 >= MAX_VOICE_SECONDS) {
+            if (mediaRecorderRef.current && mediaRecorderRef.current.state === "recording") {
+              mediaRecorderRef.current.stop();
+            }
+            setIsRecording(false);
+            if (timerRef.current) {
+              clearInterval(timerRef.current);
+              timerRef.current = null;
+            }
+            toast(`Max ${MAX_VOICE_SECONDS}s voice note reached — processing...`);
+            return MAX_VOICE_SECONDS;
+          }
+          return s + 1;
+        });
+      }, 1000);
     } catch (err) {
       toast.error(t('audio_error') || "Microphone access denied");
     }
@@ -176,6 +343,7 @@ export default function AddExpenseModal({ isOpen, onClose, projectId, projectNam
       const base64Data = canvas.toDataURL("image/jpeg", 0.7).split(',')[1];
       
       const res = await parseExpenseFromImage(base64Data, "image/jpeg");
+      if (res?.quota) setAiQuota(res.quota);
       if (res && res.success) {
         const exp = res.data;
         setDetectedExpenses([{
@@ -215,6 +383,7 @@ export default function AddExpenseModal({ isOpen, onClose, projectId, projectNam
       reader.onloadend = async () => {
         const base64Data = (reader.result as string).split(',')[1];
         const res = await parseMultipleExpensesFromAudio(base64Data, blob.type);
+        if ((res as any)?.quota) setAiQuota((res as any).quota);
         if (res.success && (res as any).data && Array.isArray((res as any).data)) {
           const newExpenses = (res as any).data.map((exp: any) => ({
             id: Math.random().toString(36).substr(2, 9),
@@ -366,14 +535,57 @@ export default function AddExpenseModal({ isOpen, onClose, projectId, projectNam
             {tab === "MANUAL" && (
               <div className="space-y-4">
                 <div className="flex gap-2 items-center">
-                  <div className="flex-[3]">
+                  <div className="flex-[3] relative" ref={categoryInputWrapperRef}>
                     <input
                       type="text"
                       value={manualCategory}
-                      onChange={(e) => setManualCategory(e.target.value)}
-                      placeholder='Category'
+                      onFocus={() => setShowSuggestions(true)}
+                      onChange={(e) => {
+                        setManualCategory(e.target.value);
+                        setShowSuggestions(true);
+                      }}
+                      placeholder="Category (type to search)"
                       className="w-full bg-white dark:bg-slate-800/80 border border-gray-300 dark:border-slate-700 rounded-xl px-3 text-gray-900 dark:text-white placeholder-gray-400 dark:placeholder-slate-500 focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500 text-sm font-semibold h-[46px] shadow-sm"
                     />
+
+                    {/* Auto-fetch matching saved categories dropdown */}
+                    {showSuggestions && trimmedQuery.length > 0 && (matchingCategories.length > 0 || !exactCategoryMatch) && (
+                      <div className="absolute left-0 right-0 top-[50px] z-30 bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-700 rounded-xl shadow-xl overflow-hidden max-h-52 overflow-y-auto">
+                        {matchingCategories.map((cat) => (
+                          <button
+                            key={cat}
+                            type="button"
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              setManualCategory(cat);
+                              setShowSuggestions(false);
+                            }}
+                            className="w-full px-3.5 py-2.5 text-left text-sm font-semibold text-gray-800 dark:text-slate-100 hover:bg-amber-50 dark:hover:bg-slate-700 flex items-center justify-between transition-colors"
+                          >
+                            <span>{cat}</span>
+                            <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
+                              Saved
+                            </span>
+                          </button>
+                        ))}
+                        {!exactCategoryMatch && (
+                          <button
+                            type="button"
+                            disabled={isSavingCategory}
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              handleSaveNewCategory(trimmedQuery);
+                            }}
+                            className="w-full px-3.5 py-2.5 text-left text-sm font-bold text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-500/10 border-t border-gray-100 dark:border-slate-700/70 flex items-center gap-1.5 transition-colors"
+                          >
+                            <svg className="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M12 4v16m8-8H4" />
+                            </svg>
+                            <span>Add &ldquo;{trimmedQuery}&rdquo;</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                   <div className="flex-[2]">
                     <input
@@ -388,105 +600,106 @@ export default function AddExpenseModal({ isOpen, onClose, projectId, projectNam
                   </div>
                   <button
                     onClick={handleAddManual}
-                    disabled={!manualCategory || !manualAmount}
+                    disabled={!manualCategory.trim() || !manualAmount}
                     className="w-[46px] h-[46px] flex items-center justify-center bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl shadow-sm transition-colors disabled:opacity-50 shrink-0"
                   >
                     <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M12 4v16m8-8H4" /></svg>
                   </button>
                 </div>
 
-                {/* Predefined Categories */}
-                <div className="flex flex-wrap gap-2 pt-2">
-                  {categories.map((cat, idx) => (
-                    <button
-                      key={idx}
-                      type="button"
-                      onClick={() => setManualCategory(cat)}
-                      className={`px-4 py-2 rounded-full text-sm font-bold transition-all flex items-center gap-1.5 group ${
-                        manualCategory.toLowerCase() === cat.toLowerCase()
-                          ? "bg-amber-500 text-gray-900 shadow-md scale-105"
-                          : "bg-gray-100 text-gray-700 hover:bg-gray-200 border border-gray-200 dark:bg-slate-800/80 dark:text-slate-300 dark:hover:bg-slate-700 dark:border-slate-700/50"
-                      }`}
-                    >
-                      {cat}
-                      <div 
-                        onClick={(e) => {
+                {/* Account-wise Recent Categories (max 8) */}
+                <div className="pt-1">
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-gray-400 dark:text-slate-500">
+                      {isLoadingCategories ? "Loading categories..." : "Recent Categories"}
+                    </span>
+                    {allCategories.length > MAX_QUICK_CHIPS && (
+                      <span className="text-[11px] text-gray-400 dark:text-slate-500">
+                        Top {MAX_QUICK_CHIPS} of {allCategories.length} · type to search all
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {topCategories.map((cat) => (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() => {
+                          setManualCategory(cat);
+                          setShowSuggestions(false);
+                        }}
+                        className={`px-4 py-2 rounded-full text-sm font-bold transition-all flex items-center gap-1.5 group ${
+                          manualCategory.toLowerCase() === cat.toLowerCase()
+                            ? "bg-amber-500 text-gray-900 shadow-md scale-105"
+                            : "bg-gray-100 text-gray-700 hover:bg-gray-200 border border-gray-200 dark:bg-slate-800/80 dark:text-slate-300 dark:hover:bg-slate-700 dark:border-slate-700/50"
+                        }`}
+                      >
+                        {cat}
+                        <div
+                          onClick={(e) => {
                             e.stopPropagation();
                             setCategoryToDelete(cat);
                           }}
                           className={`ml-1 p-0.5 rounded-full transition-colors ${
-                            manualCategory.toLowerCase() === cat.toLowerCase() 
-                              ? 'hover:bg-amber-600/50 text-gray-900' 
-                              : 'hover:bg-gray-300 dark:hover:bg-slate-600 text-gray-500 dark:text-slate-400'
+                            manualCategory.toLowerCase() === cat.toLowerCase()
+                              ? "hover:bg-amber-600/50 text-gray-900"
+                              : "hover:bg-gray-300 dark:hover:bg-slate-600 text-gray-500 dark:text-slate-400"
                           }`}
                         >
                           <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M6 18L18 6M6 6l12 12" /></svg>
                         </div>
-                    </button>
-                  ))}
-                  {isAddingCategory ? (
-                    <div className="flex items-center gap-1 bg-white dark:bg-slate-800 border border-gray-300 dark:border-slate-700/50 rounded-full pr-1 pl-3 shadow-sm">
-                      <input
-                        type="text"
-                        autoFocus
-                        value={newCategoryName}
-                        onChange={(e) => setNewCategoryName(e.target.value)}
-                        placeholder="New category..."
-                        className="bg-transparent text-sm text-gray-900 dark:text-white placeholder-gray-400 dark:placeholder-slate-400 focus:outline-none w-28 py-1.5"
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            const trimmed = newCategoryName.trim();
-                            if (trimmed) {
-                              const properCat = trimmed.charAt(0).toUpperCase() + trimmed.slice(1).toLowerCase();
-                              if (!categories.find(c => c.toLowerCase() === properCat.toLowerCase())) {
-                                setCategories(prev => [...prev, properCat]);
-                              }
-                              setManualCategory(properCat);
+                      </button>
+                    ))}
+                    {isAddingCategory ? (
+                      <div className="flex items-center gap-1 bg-white dark:bg-slate-800 border border-gray-300 dark:border-slate-700/50 rounded-full pr-1 pl-3 shadow-sm">
+                        <input
+                          type="text"
+                          autoFocus
+                          value={newCategoryName}
+                          onChange={(e) => setNewCategoryName(e.target.value)}
+                          placeholder="New category..."
+                          disabled={isSavingCategory}
+                          className="bg-transparent text-sm text-gray-900 dark:text-white placeholder-gray-400 dark:placeholder-slate-400 focus:outline-none w-28 py-1.5"
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              handleSaveNewCategory(newCategoryName);
+                            } else if (e.key === "Escape") {
                               setIsAddingCategory(false);
                               setNewCategoryName("");
                             }
-                          } else if (e.key === 'Escape') {
+                          }}
+                        />
+                        <button
+                          type="button"
+                          disabled={isSavingCategory || !newCategoryName.trim()}
+                          onClick={() => handleSaveNewCategory(newCategoryName)}
+                          className="p-1.5 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white transition-colors disabled:opacity-50"
+                        >
+                          <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M5 13l4 4L19 7" /></svg>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
                             setIsAddingCategory(false);
                             setNewCategoryName("");
-                          }
-                        }}
-                      />
+                          }}
+                          className="p-1.5 rounded-full text-gray-400 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-slate-700 transition-colors"
+                        >
+                          <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M6 18L18 6M6 6l12 12" /></svg>
+                        </button>
+                      </div>
+                    ) : (
                       <button
-                        onClick={() => {
-                          const trimmed = newCategoryName.trim();
-                          if (trimmed) {
-                            const properCat = trimmed.charAt(0).toUpperCase() + trimmed.slice(1).toLowerCase();
-                            if (!categories.find(c => c.toLowerCase() === properCat.toLowerCase())) {
-                              setCategories(prev => [...prev, properCat]);
-                            }
-                            setManualCategory(properCat);
-                          }
-                          setIsAddingCategory(false);
-                          setNewCategoryName("");
-                        }}
-                        className="p-1.5 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white transition-colors"
+                        type="button"
+                        onClick={() => setIsAddingCategory(true)}
+                        className="px-4 py-2 rounded-full text-sm font-bold border border-gray-300 dark:border-slate-700/50 text-gray-500 dark:text-slate-400 hover:bg-gray-100 dark:hover:bg-slate-800/80 transition-colors flex items-center gap-1.5"
                       >
-                        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M5 13l4 4L19 7" /></svg>
+                        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M12 4v16m8-8H4" /></svg>
+                        Add category
                       </button>
-                      <button
-                        onClick={() => {
-                          setIsAddingCategory(false);
-                          setNewCategoryName("");
-                        }}
-                        className="p-1.5 rounded-full text-gray-400 dark:text-slate-400 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-slate-700 transition-colors"
-                      >
-                        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M6 18L18 6M6 6l12 12" /></svg>
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      onClick={() => setIsAddingCategory(true)}
-                      className="px-4 py-2 rounded-full text-sm font-bold border border-gray-300 dark:border-slate-700/50 text-gray-500 dark:text-slate-400 hover:bg-gray-100 dark:hover:bg-slate-800/80 transition-colors flex items-center gap-1.5"
-                    >
-                      <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M12 4v16m8-8H4" /></svg>
-                      Add category
-                    </button>
-                  )}
+                    )}
+                  </div>
                 </div>
 
                 {/* Inline Confirmation for Deletion */}
@@ -497,25 +710,23 @@ export default function AddExpenseModal({ isOpen, onClose, projectId, projectNam
                         <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
                       </div>
                       <span className="text-sm font-medium text-red-800 dark:text-red-200">
-                        Delete "{categoryToDelete}"?
+                        Remove &ldquo;{categoryToDelete}&rdquo; from quick list?
                       </span>
                     </div>
                     <div className="flex items-center gap-2">
                       <button
+                        type="button"
                         onClick={() => setCategoryToDelete(null)}
                         className="px-3 py-1.5 text-xs font-bold text-gray-600 dark:text-slate-300 hover:bg-gray-200 dark:hover:bg-slate-700 rounded-lg transition-colors"
                       >
                         Cancel
                       </button>
                       <button
-                        onClick={() => {
-                          setCategories(prev => prev.filter(c => c !== categoryToDelete));
-                          if (manualCategory === categoryToDelete) setManualCategory("");
-                          setCategoryToDelete(null);
-                        }}
+                        type="button"
+                        onClick={handleConfirmDeleteCategory}
                         className="px-3 py-1.5 text-xs font-bold bg-red-600 hover:bg-red-700 text-white rounded-lg transition-colors shadow-sm"
                       >
-                        Delete
+                        Remove
                       </button>
                     </div>
                   </div>
@@ -539,16 +750,42 @@ export default function AddExpenseModal({ isOpen, onClose, projectId, projectNam
 
                 <div className="flex items-center gap-3">
                   <span className="flex-1 h-px bg-gray-200 dark:bg-slate-700" />
-                  <span className="text-[10px] text-gray-400 dark:text-slate-500 font-bold uppercase tracking-wider">Beta Features</span>
+                  <span className="text-[10px] text-gray-400 dark:text-slate-500 font-bold uppercase tracking-wider">
+                    Beta Features
+                  </span>
+                  {aiQuota && (
+                    <span
+                      className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                        aiQuota.remaining === 0
+                          ? "bg-red-100 text-red-700 dark:bg-red-500/15 dark:text-red-400"
+                          : aiQuota.isTrial
+                          ? "bg-amber-100 text-amber-800 dark:bg-amber-500/15 dark:text-amber-400"
+                          : "bg-emerald-100 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400"
+                      }`}
+                    >
+                      {aiQuota.isTrial
+                        ? `Trial: ${aiQuota.remaining}/${aiQuota.limit} left`
+                        : `${aiQuota.remaining}/${aiQuota.limit} today`}
+                    </span>
+                  )}
                   <span className="flex-1 h-px bg-gray-200 dark:bg-slate-700" />
                 </div>
+
+                {aiQuota && !aiQuota.allowed && (
+                  <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/20 text-xs font-medium text-amber-800 dark:text-amber-300">
+                    {aiQuota.reason ||
+                      (aiQuota.isTrial
+                        ? "Trial AI limit reached (5/5). Upgrade your plan for 30 AI scans/day, or use Quick Text entry above."
+                        : "Daily AI limit reached (30/30). Resets tomorrow, or use Quick Text entry above.")}
+                  </div>
+                )}
 
                 <div className="flex gap-3">
                   {/* Voice Button */}
                   <button
                     type="button"
                     onClick={isRecording ? stopRecording : startRecording}
-                    disabled={isProcessing}
+                    disabled={isProcessing || Boolean(aiQuota && !aiQuota.allowed && !isRecording)}
                     className={`flex-1 relative overflow-hidden rounded-xl border p-3 flex flex-col items-center justify-center gap-2 transition-all ${
                       isRecording
                         ? "border-red-400 bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400"
@@ -572,8 +809,14 @@ export default function AddExpenseModal({ isOpen, onClose, projectId, projectNam
                   <div className="flex-1 relative h-[72px]">
                     <button
                       type="button"
-                      onClick={() => !isProcessing && fileInputRef.current?.click()}
-                      disabled={isProcessing}
+                      onClick={() => {
+                        if (aiQuota && !aiQuota.allowed) {
+                          toast.error(aiQuota.reason || "AI usage limit reached.");
+                          return;
+                        }
+                        if (!isProcessing) fileInputRef.current?.click();
+                      }}
+                      disabled={isProcessing || Boolean(aiQuota && !aiQuota.allowed)}
                       className="w-full h-full rounded-xl border border-gray-200 dark:border-slate-700 bg-gray-50 dark:bg-slate-800/30 p-3 flex flex-col items-center justify-center gap-2 text-gray-600 dark:text-slate-300 hover:bg-gray-100 dark:hover:bg-slate-700 transition-all disabled:opacity-50"
                     >
                       <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">

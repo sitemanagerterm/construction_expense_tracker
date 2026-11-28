@@ -47,6 +47,11 @@ model Tenant {
 
   lastExpiryNotificationSent DateTime?
 
+  // Smart Entry (AI Voice / Receipt) Quota Tracking
+  aiTrialUsageCount     Int                @default(0)
+  aiDailyUsageCount     Int                @default(0)
+  aiDailyUsageDate      String?            // YYYY-MM-DD (IST)
+
   createdAt             DateTime           @default(now())
   updatedAt             DateTime           @updatedAt
 
@@ -56,6 +61,24 @@ model Tenant {
   paymentHistory        PaymentHistory[]
   paymentRequests       PaymentRequest[]
   roles                 TenantRole[]
+  categories            TenantCategory[]
+}
+
+model TenantCategory {
+  id         String    @id @default(cuid())
+  tenantId   String
+  tenant     Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  name       String
+  normalized String
+  isDefault  Boolean   @default(false)
+  isHidden   Boolean   @default(false)
+  usageCount Int       @default(0)
+  lastUsedAt DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  @@unique([tenantId, normalized])
+  @@index([tenantId, isHidden, lastUsedAt])
 }
 
 model User {

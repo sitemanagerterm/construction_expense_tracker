@@ -4,6 +4,7 @@ import { prisma } from "@/lib/prisma";
 import { getServerSession } from "next-auth/next";
 import { authOptions } from "@/lib/auth";
 import { revalidatePath } from "next/cache";
+import { getExpenseModalCategories, recordTenantCategoryUsage } from "@/app/actions/categories";
 
 // Type for the incoming expense data
 export type CreateExpenseInput = {
@@ -44,7 +45,7 @@ export async function createExpense(data: CreateExpenseInput) {
         projectId,
         userId: session.user.id,
         amount,
-        category,
+        category: category.trim().toUpperCase(),
         date: new Date(date),
         notes,
         receiptUrl
@@ -54,6 +55,10 @@ export async function createExpense(data: CreateExpenseInput) {
         user: { select: { name: true, role: true } }
       }
     });
+
+    if (session.user.tenantId) {
+      await recordTenantCategoryUsage(session.user.tenantId as string, [category]);
+    }
 
     revalidatePath("/dashboard/expenses");
     revalidatePath("/dashboard/projects");
@@ -262,22 +267,11 @@ export async function parseExpenseFromAudio(base64Data: string, mimeType: string
 
 export async function getTenantCategories() {
   try {
-    const session = await getServerSession(authOptions);
-    if (!session?.user?.tenantId) {
-      return { success: false, error: "Unauthorized" };
+    const res = await getExpenseModalCategories();
+    if (!res.success) {
+      return { success: false, error: res.error || "Unauthorized" };
     }
-
-    const categories = await prisma.expense.findMany({
-      where: {
-        project: { tenantId: session.user.tenantId },
-        isDeleted: false
-      },
-      select: { category: true },
-      distinct: ['category']
-    });
-
-    const categoryList = categories.map(c => c.category).filter(Boolean);
-    return { success: true, categories: categoryList };
+    return { success: true, categories: res.allCategories };
   } catch (error) {
     console.error("Failed to fetch categories:", error);
     return { success: false, error: "Failed to fetch categories" };

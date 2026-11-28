@@ -4,6 +4,7 @@ import { prisma } from "@/lib/prisma";
 import { getServerSession } from "next-auth/next";
 import { authOptions } from "@/lib/auth";
 import { revalidatePath } from "next/cache";
+import { recordTenantCategoryUsage } from "@/app/actions/categories";
 
 export async function addCredit(data: { projectId: string; amount: number; paymentMethod: string; notes?: string }) {
   const session = await getServerSession(authOptions);
@@ -176,12 +177,18 @@ export async function addExpenses(projectId: string, expenses: Array<{ category:
     data: expenses.map(exp => ({
       projectId,
       userId: session.user.id,
-      category: exp.category.toUpperCase(), // basic normalization
+      category: exp.category.trim().toUpperCase(), // basic normalization
       amount: exp.amount,
       notes: exp.notes || "",
       date: exp.date ? new Date(exp.date) : new Date(),
     }))
   });
+
+  // Track recent usage & auto-save any new categories for this account
+  await recordTenantCategoryUsage(
+    session.user.tenantId as string,
+    expenses.map(exp => exp.category)
+  );
 
   revalidatePath(`/dashboard/projects/${projectId}`);
   return { success: true };
